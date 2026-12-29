@@ -109,10 +109,25 @@ enum Overlay {
     End(EndPortForwardDialog),
 }
 
+/// Which field produced a search hit. ComputerName outranks InstanceId.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchField {
+    ComputerName,
+    InstanceId,
+}
+
+/// Incremental `/` search. Esc restores `origin`.
+#[derive(Debug, Clone)]
+struct InstanceSearch {
+    query: String,
+    origin: Option<usize>,
+}
+
 #[derive(Default, Debug)]
 pub struct SSMInstancesScreen {
     pub instances_state: TableState,
     overlay: Option<Overlay>,
+    search: Option<InstanceSearch>,
 }
 
 impl SSMInstancesScreen {
@@ -124,7 +139,181 @@ impl SSMInstancesScreen {
         Self {
             instances_state: state,
             overlay: None,
+            search: None,
         }
+    }
+
+    fn begin_search(&mut self) {
+        self.search = Some(InstanceSearch {
+            query: String::new(),
+            origin: self.instances_state.selected(),
+        });
+    }
+
+    fn accept_search(&mut self) {
+        self.search = None;
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            self.instances_state.select(search.origin);
+        }
+    }
+
+    /// Move the selection to the best match for the current query.
+    /// An empty query returns to the row that was selected when `/` was pressed.
+    /// A query with no hit leaves the selection where it is.
+    fn jump_to_query(&mut self, instances: &[InstanceInfo]) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let origin = search.origin;
+        let query = search.query.clone();
+        if query.is_empty() {
+            self.instances_state.select(origin);
+            return;
+        }
+        if let Some(index) = find_best_match(instances, &query) {
+            self.instances_state.select(Some(index));
+        }
+    }
+
+    /// ↑/↓ while searching: walk matches in list order.
+    /// With an empty query, move one row and treat that row as the cancel point.
+    fn cycle_match(&mut self, instances: &[InstanceInfo], forward: bool) {
+        let query = match &self.search {
+            Some(search) => search.query.clone(),
+            None => return,
+        };
+        let len = instances.len();
+        if len == 0 {
+            return;
+        }
+
+        if query.is_empty() {
+            let index = match self.instances_state.selected() {
+                Some(i) if forward => (i + 1) % len,
+                Some(0) if !forward => len - 1,
+                Some(i) => i - 1,
+                None => 0,
+            };
+            self.instances_state.select(Some(index));
+            if let Some(search) = &mut self.search {
+                search.origin = Some(index);
+            }
+            return;
+        }
+
+        let matches = matching_indices(instances, &query);
+        if matches.is_empty() {
+            return;
+        }
+        let current = self.instances_state.selected();
+        let index = if forward {
+            matches
+                .iter()
+                .copied()
+                .find(|i| current.is_some_and(|c| *i > c))
+                .unwrap_or(matches[0])
+        } else {
+            matches
+                .iter()
+                .copied()
+                .rev()
+                .find(|i| current.is_some_and(|c| *i < c))
+                .unwrap_or(matches[matches.len() - 1])
+        };
+        self.instances_state.select(Some(index));
+    }
+
+    fn handle_search_key(&mut self, instances: &[InstanceInfo], key: KeyCode) {
+        match key {
+            KeyCode::Esc => self.cancel_search(),
+            KeyCode::Enter => self.accept_search(),
+            KeyCode::Backspace => {
+                if let Some(search) = &mut self.search {
+                    search.query.pop();
+                }
+                self.jump_to_query(instances);
+            }
+            KeyCode::Down => self.cycle_match(instances, true),
+            KeyCode::Up => self.cycle_match(instances, false),
+            KeyCode::Char(c) => {
+                if let Some(search) = &mut self.search {
+                    search.query.push(c);
+                }
+                self.jump_to_query(instances);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_search_bar(&self, frame: &mut Frame, area: Rect, instances: &[InstanceInfo]) {
+        let Some(search) = &self.search else {
+            return;
+        };
+
+        let matches = matching_indices(instances, &search.query);
+        let field = self.instances_state.selected().and_then(|index| {
+            instances
+                .get(index)
+                .and_then(|instance| search_field(instance, &search.query))
+        });
+        let no_match = !search.query.is_empty() && matches.is_empty();
+        let border = if no_match { Color::Red } else { Color::Cyan };
+
+        let status = if search.query.is_empty() {
+            "ComputerName, then InstanceId".to_string()
+        } else if no_match {
+            "no match".to_string()
+        } else {
+            let noun = if matches.len() == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            match field {
+                Some(SearchField::ComputerName) => {
+                    format!("{} {noun} · ComputerName", matches.len())
+                }
+                Some(SearchField::InstanceId) => {
+                    format!("{} {noun} · InstanceId", matches.len())
+                }
+                None => format!("{} {noun}", matches.len()),
+            }
+        };
+        let status_style = if no_match {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+
+        let line = Line::from(vec![
+            Span::styled(
+                "/",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                search.query.as_str(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("█", Style::default().fg(Color::White)),
+            Span::raw("  "),
+            Span::styled(status, status_style),
+        ]);
+
+        let bar = Paragraph::new(line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border))
+                .title(" Search ")
+                .title_bottom(Line::from(" ↑↓ next match · Enter accept · Esc cancel ").centered()),
+        );
+        frame.render_widget(bar, area);
     }
 
     fn selected_instance_id(&self, app: &crate::ui::ssm::SSMApp) -> Option<String> {
@@ -482,12 +671,22 @@ impl Screen for SSMInstancesScreen {
     }
 
     fn draw(&self, frame: &mut Frame, app: &crate::ui::ssm::SSMApp) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
+        let searching = self.search.is_some();
+        let constraints = if searching {
+            vec![
                 Constraint::Length(3), // Current profile
                 Constraint::Min(5),    // Instances list
-            ])
+                Constraint::Length(3), // Incremental search
+            ]
+        } else {
+            vec![
+                Constraint::Length(3), // Current profile
+                Constraint::Min(5),    // Instances list
+            ]
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
             .split(frame.area());
 
         let profile_text = format!("Active AWS Profile: {}", app.current_profile);
@@ -516,6 +715,12 @@ impl Screen for SSMInstancesScreen {
                 .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         ]);
 
+        let query = self
+            .search
+            .as_ref()
+            .map(|search| search.query.as_str())
+            .unwrap_or("");
+
         let rows: Vec<Row> = app
             .instances
             .iter()
@@ -543,8 +748,8 @@ impl Screen for SSMInstancesScreen {
                     } else {
                         row_style
                     }),
-                    Cell::from(instance.computer_name.as_str()),
-                    Cell::from(instance.instance_id.as_str()),
+                    searchable_cell(&instance.computer_name, query),
+                    searchable_cell(&instance.instance_id, query),
                     Cell::from(instance.last_ping_date_time.as_str()),
                     Cell::from(instance.ping_status.as_str()),
                     Cell::from(instance.platform_name.as_str()),
@@ -560,7 +765,7 @@ impl Screen for SSMInstancesScreen {
         let title = if app.loading {
             "SSM Instances (Loading...)"
         } else {
-            "SSM Instances (↑↓ navigate, s=session, f=port-forward/stop, p=profiles, r=refresh, q=quit)"
+            "SSM Instances (↑↓ navigate, /=search, s=session, f=port-forward/stop, p=profiles, r=refresh, q=quit)"
         };
 
         let table = Table::new(
@@ -585,6 +790,10 @@ impl Screen for SSMInstancesScreen {
         .highlight_symbol(">> ");
 
         frame.render_stateful_widget(table, chunks[1], &mut self.instances_state.clone());
+
+        if searching {
+            self.draw_search_bar(frame, chunks[2], &app.instances);
+        }
 
         match &self.overlay {
             Some(Overlay::Start(d)) => self.draw_start_dialog(frame, d),
@@ -616,7 +825,17 @@ impl Screen for SSMInstancesScreen {
             return None;
         }
 
+        if self.search.is_some() {
+            self.handle_search_key(&app.instances, key);
+            return None;
+        }
+
         match key {
+            KeyCode::Char('/') => {
+                self.begin_search();
+                None
+            }
+
             KeyCode::Down => {
                 let i = match self.instances_state.selected() {
                     Some(i) if i < app.instances.len().saturating_sub(1) => i + 1,
@@ -701,6 +920,111 @@ impl Screen for SSMInstancesScreen {
     }
 }
 
+/// Case-insensitive ASCII substring search. Returns byte offsets on a char boundary.
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let needle_bytes = needle.as_bytes();
+    let haystack_bytes = haystack.as_bytes();
+    let mut index = 0;
+    while index + needle_bytes.len() <= haystack_bytes.len() {
+        if !haystack.is_char_boundary(index) {
+            index += 1;
+            continue;
+        }
+        let end = index + needle_bytes.len();
+        if haystack.is_char_boundary(end)
+            && haystack_bytes[index..end]
+                .iter()
+                .zip(needle_bytes)
+                .all(|(left, right)| left.to_ascii_lowercase() == right.to_ascii_lowercase())
+        {
+            return Some((index, end));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn match_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    let mut rest = haystack;
+    while let Some((start, end)) = find_ignore_ascii_case(rest, needle) {
+        ranges.push((offset + start, offset + end));
+        if end == 0 {
+            break;
+        }
+        offset += end;
+        rest = &rest[end..];
+    }
+    ranges
+}
+
+fn search_field(instance: &InstanceInfo, query: &str) -> Option<SearchField> {
+    if query.is_empty() {
+        return None;
+    }
+    if find_ignore_ascii_case(&instance.computer_name, query).is_some() {
+        Some(SearchField::ComputerName)
+    } else if find_ignore_ascii_case(&instance.instance_id, query).is_some() {
+        Some(SearchField::InstanceId)
+    } else {
+        None
+    }
+}
+
+/// First ComputerName hit in list order, otherwise the first InstanceId hit.
+fn find_best_match(instances: &[InstanceInfo], query: &str) -> Option<usize> {
+    let mut instance_id_match = None;
+    for (index, instance) in instances.iter().enumerate() {
+        match search_field(instance, query) {
+            Some(SearchField::ComputerName) => return Some(index),
+            Some(SearchField::InstanceId) if instance_id_match.is_none() => {
+                instance_id_match = Some(index);
+            }
+            _ => {}
+        }
+    }
+    instance_id_match
+}
+
+/// Every hit, in list order, so ↑/↓ can walk them.
+fn matching_indices(instances: &[InstanceInfo], query: &str) -> Vec<usize> {
+    instances
+        .iter()
+        .enumerate()
+        .filter_map(|(index, instance)| search_field(instance, query).map(|_| index))
+        .collect()
+}
+
+fn searchable_cell(text: &str, query: &str) -> Cell<'static> {
+    let ranges = match_ranges(text, query);
+    if ranges.is_empty() {
+        return Cell::from(text.to_string());
+    }
+
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        if start > cursor {
+            spans.push(Span::raw(text[cursor..start].to_string()));
+        }
+        spans.push(Span::styled(
+            text[start..end].to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        spans.push(Span::raw(text[cursor..].to_string()));
+    }
+    Cell::from(Line::from(spans))
+}
+
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     let popup_width = (r.width as u32 * percent_x as u32 / 100)
         .max(40)
@@ -715,5 +1039,121 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
         y,
         width: popup_width,
         height: popup_height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(computer_name: &str, instance_id: &str) -> InstanceInfo {
+        InstanceInfo {
+            instance_id: instance_id.to_string(),
+            computer_name: computer_name.to_string(),
+            last_ping_date_time: String::new(),
+            ping_status: String::new(),
+            platform_type: String::new(),
+            platform_name: String::new(),
+            resource_type: String::new(),
+        }
+    }
+
+    fn sample() -> Vec<InstanceInfo> {
+        vec![
+            inst("web", "i-aaa"),
+            inst("other", "i-box"),
+            inst("box-1", "i-zzz"),
+            inst("API-Prod", "i-prod"),
+        ]
+    }
+
+    #[test]
+    fn computer_name_outranks_an_earlier_instance_id() {
+        let instances = sample();
+        // "box" is in other/i-box (index 1) and box-1 (index 2).
+        assert_eq!(find_best_match(&instances, "box"), Some(2));
+        assert_eq!(matching_indices(&instances, "box"), vec![1, 2]);
+    }
+
+    #[test]
+    fn falls_back_to_instance_id_when_no_computer_name_matches() {
+        let instances = sample();
+        assert_eq!(find_best_match(&instances, "i-aaa"), Some(0));
+        assert_eq!(find_best_match(&instances, "ZZZ"), Some(2));
+    }
+
+    #[test]
+    fn search_is_a_case_insensitive_substring() {
+        let instances = sample();
+        assert_eq!(find_best_match(&instances, "prod"), Some(3));
+        assert_eq!(find_best_match(&instances, "API"), Some(3));
+        assert_eq!(
+            search_field(&instances[3], "prod"),
+            Some(SearchField::ComputerName)
+        );
+        assert_eq!(
+            search_field(&instances[1], "box"),
+            Some(SearchField::InstanceId)
+        );
+    }
+
+    #[test]
+    fn empty_query_and_unknown_name_do_not_match() {
+        let instances = sample();
+        assert_eq!(find_best_match(&instances, ""), None);
+        assert_eq!(find_best_match(&instances, "missing"), None);
+        assert!(matching_indices(&instances, "").is_empty());
+    }
+
+    #[test]
+    fn match_ranges_skip_non_matches_and_repeat() {
+        assert_eq!(match_ranges("Web-Prod", "prod"), vec![(4, 8)]);
+        assert_eq!(match_ranges("ab-AB", "ab"), vec![(0, 2), (3, 5)]);
+        assert!(match_ranges("web", "").is_empty());
+        assert!(match_ranges("web", "webs").is_empty());
+    }
+
+    #[test]
+    fn typing_jumps_to_the_match_and_escape_restores_origin() {
+        let instances = sample();
+        let mut screen = SSMInstancesScreen::new(&instances);
+        screen.instances_state.select(Some(0));
+        screen.begin_search();
+
+        for ch in ['b', 'o', 'x'] {
+            screen.handle_search_key(&instances, KeyCode::Char(ch));
+        }
+        assert_eq!(screen.instances_state.selected(), Some(2));
+
+        screen.handle_search_key(&instances, KeyCode::Down);
+        assert_eq!(screen.instances_state.selected(), Some(1));
+
+        screen.handle_search_key(&instances, KeyCode::Up);
+        assert_eq!(screen.instances_state.selected(), Some(2));
+
+        screen.handle_search_key(&instances, KeyCode::Char('z'));
+        // No row matches "boxz"; selection stays on the last hit.
+        assert_eq!(screen.instances_state.selected(), Some(2));
+
+        screen.handle_search_key(&instances, KeyCode::Backspace);
+        assert_eq!(screen.instances_state.selected(), Some(2));
+
+        screen.handle_search_key(&instances, KeyCode::Esc);
+        assert_eq!(screen.instances_state.selected(), Some(0));
+        assert!(screen.search.is_none());
+    }
+
+    #[test]
+    fn enter_keeps_the_jumped_selection() {
+        let instances = sample();
+        let mut screen = SSMInstancesScreen::new(&instances);
+        screen.begin_search();
+        screen.handle_search_key(&instances, KeyCode::Char('a'));
+        screen.handle_search_key(&instances, KeyCode::Char('p'));
+        screen.handle_search_key(&instances, KeyCode::Char('i'));
+        assert_eq!(screen.instances_state.selected(), Some(3));
+        screen.handle_search_key(&instances, KeyCode::Enter);
+        assert_eq!(screen.instances_state.selected(), Some(3));
+        assert!(screen.search.is_none());
     }
 }
